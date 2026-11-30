@@ -368,7 +368,9 @@ export function CanvasAssistantPanel({
             return video;
         },
         executeTool: async (action, signal) => {
-            if (action.name === "arrange_nodes" && !(await confirmCodex("允许 Codex 整理画布？", <pre className="whitespace-pre-wrap break-words text-xs">{JSON.stringify(action.arguments, null, 2)}</pre>, signal))) return { ok: false, code: "action_not_requested", message: "未允许整理画布" };
+            // [fork 改造] 原版对 arrange_nodes 弹「允许 Codex 整理画布？」确认框，
+            // 无人值守/外部 MCP 调用时无法点击，导致超时。本地 fork 版去掉该确认框，
+            // 让自动排列可被直接调用。confirmCodex 仍保留给其他工具使用。
             return executeCanvasTool(action, [], [], "codex", signal);
         },
         onApproval: async ({ method, params }, signal) => {

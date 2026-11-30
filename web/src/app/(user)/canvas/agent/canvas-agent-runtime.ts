@@ -329,7 +329,12 @@ export async function runCanvasAgent(input: RunCanvasAgentInput): Promise<RunCan
 }
 
 export function canvasAgentAllowsArrangement(userText: string) {
-    return /整理|排列|排序|对齐|布局|排版|重新摆放/.test(userText) && !/(不要|别|无需|不用).{0,8}(整理|排列|排序|对齐|布局|排版|重新摆放)/.test(userText);
+    // [fork 改造] 原版要求 userText 命中整理/排列等正则才允许 arrange_nodes，
+    // 导致外部 MCP / canvas-agent 直连调用（无对话 userText）时被 action_not_requested 拦截。
+    // 本地 fork 版：始终允许 arrange_nodes，使自动排列可被 MCP 直接调用。
+    // 保留参数 userText 以兼容调用方签名。
+    void userText;
+    return true;
 }
 
 export async function executeActions(
