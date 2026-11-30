@@ -65,6 +65,75 @@ async function saveProject(project) {
     return r.data;
 }
 
+// 读取用户全局模型配置（图片渠道 / 模型），作为出图默认值
+async function getImageConfig() {
+    const r = await api("/api/v1/user-config");
+    if (r.code !== 0) throw new Error("读取用户配置失败: " + (r.msg || ""));
+    const mc = r.data?.modelConfig || {};
+    return {
+        channelId: mc.imageChannelId || mc.activeChannelId || "",
+        model: mc.imageModel || "",
+        size: mc.imageSize || "1024x1024",
+        count: Number(mc.canvasImageCount || mc.count || 1) || 1,
+    };
+}
+
+// 提交画布图片生成任务。关键：本地渠道必须走 X-User-Model-Channel-ID 头，
+// 否则 admin 账号会被当成 remote 渠道而报「没有可用模型渠道」。
+async function submitImageTask({ prompt, channelId, model, size, count, nodeId, sourceId, clientTaskId }) {
+    const cfg = await getImageConfig();
+    const ch = channelId || cfg.channelId;
+    const mdl = model || cfg.model;
+    const sz = size || cfg.size;
+    const n = count || cfg.count;
+    if (!ch) throw new Error("未配置图片渠道（imageChannelId）");
+    if (!mdl) throw new Error("未配置图片模型（imageModel）");
+    if (!prompt) throw new Error("缺少 prompt");
+    const cid = clientTaskId || ("mcp-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8));
+    const body = {
+        endpoint: "/images/generations",
+        source: "canvas",
+        nodeId: nodeId || "",
+        sourceId: sourceId || PROJECT_ID || "",
+        clientTaskId: cid,
+        prompt,
+        request: { model: mdl, prompt, size: sz, n },
+    };
+    const headers = { "X-User-Model-Channel-ID": ch };
+    const res = await fetch(BASE_URL + "/api/v1/canvas/image-tasks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + token, ...headers },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(30_000),
+    });
+    const text = await res.text();
+    let data;
+    try { data = JSON.parse(text); } catch { data = text; }
+    if (!res.ok || data?.code !== 0) {
+        throw new Error("提交出图失败: " + (typeof data === "string" ? data.slice(0, 300) : (data?.msg || JSON.stringify(data).slice(0, 300))));
+    }
+    return { taskId: data.data?.id || data.data?.task_id || cid, ...data.data };
+}
+
+async function getImageTask(taskId) {
+    if (!taskId) throw new Error("缺少 taskId");
+    const r = await api("/api/v1/canvas/image-tasks/" + encodeURIComponent(taskId));
+    if (r.code !== 0) throw new Error("查询任务失败: " + (r.msg || ""));
+    const d = r.data || {};
+    return {
+        taskId: d.id || taskId,
+        status: d.status || null,
+        progress: d.progress ?? null,
+        url: d.url || d.image_url || null,
+        prompt: d.prompt || null,
+        model: d.model || null,
+        error: d.error || d.errorDetails || d.error_message || null,
+        raw: d,
+    };
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 // 与前端 canvas-client-page.tsx 一致的 4 列网格算法
 function arrangePositions(nodes, nodeIds) {
     const byId = new Map(nodes.map((n) => [n.id, n]));
@@ -150,6 +219,54 @@ const TOOLS = [
             required: ["positions"],
         },
     },
+    {
+        name: "get_image_config",
+        description: "读取当前画布账号的图片出图配置（图片渠道 ID、模型、尺寸、数量）。用于出图前确认渠道与模型。",
+        inputSchema: { type: "object", properties: {} },
+    },
+    {
+        name: "generate_image",
+        description: "通过无限画布后端提交图片生成任务（走当前账号渠道与计费，统一走画布）。不指定 channel/model/size 时使用用户全局配置默认值。返回 taskId，随后用 get_image_task 查询。这是真正提交生成（会产生计费），不是创建 idle 节点。",
+        inputSchema: {
+            type: "object",
+            properties: {
+                prompt: { type: "string", description: "出图提示词（必填）" },
+                channelId: { type: "string", description: "图片渠道 ID，可选；默认取用户配置的 imageChannelId" },
+                model: { type: "string", description: "图片模型名，可选；默认取用户配置的 imageModel（如 Tongyi-MAI/Z-Image-Turbo、glm-image）" },
+                size: { type: "string", description: "图片尺寸，可选；默认取用户配置，如 1024x1024" },
+                count: { type: "number", description: "生成数量 1-4，可选；默认取用户配置" },
+                nodeId: { type: "string", description: "关联画布节点 ID，可选" },
+                sourceId: { type: "string", description: "来源项目 ID，可选；默认取 CANVAS_PROJECT_ID" },
+            },
+            required: ["prompt"],
+        },
+    },
+    {
+        name: "get_image_task",
+        description: "查询图片生成任务状态与结果图片 URL。status 为 completed 时 url 字段为出图地址。",
+        inputSchema: {
+            type: "object",
+            properties: { taskId: { type: "string", description: "generate_image 返回的 taskId" } },
+            required: ["taskId"],
+        },
+    },
+    {
+        name: "generate_image_wait",
+        description: "提交图片生成并轮询直到完成（一步到位）。返回最终 status、图片 URL、模型与提示词。默认最多等待 180 秒。会产生计费。",
+        inputSchema: {
+            type: "object",
+            properties: {
+                prompt: { type: "string", description: "出图提示词（必填）" },
+                channelId: { type: "string", description: "图片渠道 ID，可选" },
+                model: { type: "string", description: "图片模型名，可选" },
+                size: { type: "string", description: "图片尺寸，可选" },
+                count: { type: "number", description: "生成数量 1-4，可选" },
+                timeoutSeconds: { type: "number", description: "最长等待秒数，默认 180" },
+                pollIntervalMs: { type: "number", description: "轮询间隔毫秒，默认 3000" },
+            },
+            required: ["prompt"],
+        },
+    },
 ];
 
 function textResult(obj) {
@@ -195,6 +312,39 @@ async function handleCall(name, args) {
         const nextNodes = (p.nodes || []).map((n) => map.has(n.id) ? { ...n, position: map.get(n.id) } : n);
         const saved = await saveProject({ ...p, nodes: nextNodes });
         return textResult({ ok: true, projectId: p.id, updatedCount: map.size, updatedAt: saved?.updatedAt || null });
+    }
+    if (name === "get_image_config") {
+        return textResult({ ok: true, config: await getImageConfig() });
+    }
+    if (name === "generate_image") {
+        const t = await submitImageTask({
+            prompt: args.prompt, channelId: args.channelId, model: args.model, size: args.size,
+            count: args.count, nodeId: args.nodeId, sourceId: args.sourceId || pid,
+        });
+        return textResult({ ok: true, submitted: true, taskId: t.taskId, task: t });
+    }
+    if (name === "get_image_task") {
+        return textResult({ ok: true, ...(await getImageTask(args.taskId)) });
+    }
+    if (name === "generate_image_wait") {
+        const t = await submitImageTask({
+            prompt: args.prompt, channelId: args.channelId, model: args.model, size: args.size, count: args.count,
+        });
+        const timeoutMs = (args.timeoutSeconds || 180) * 1000;
+        const interval = args.pollIntervalMs || 3000;
+        const deadline = Date.now() + timeoutMs;
+        let last = null;
+        while (Date.now() < deadline) {
+            await sleep(interval);
+            last = await getImageTask(t.taskId);
+            if (["completed", "succeeded", "success", "failed", "error"].includes(String(last.status || "").toLowerCase())) break;
+        }
+        const ok = ["completed", "succeeded", "success"].includes(String(last?.status || "").toLowerCase());
+        return textResult({
+            ok, taskId: t.taskId, status: last?.status || "timeout", progress: last?.progress ?? null,
+            url: last?.url || null, prompt: args.prompt, model: args.model || (await getImageConfig()).model,
+            error: last?.error || null,
+        });
     }
     return textResult({ ok: false, error: "未知工具: " + name });
 }
