@@ -1,7 +1,9 @@
 "use client";
 
-// 提示词库统一占位封面：内联 SVG，无外部网络请求，不依赖 coverUrl。
-// 用于提示词卡片、详情弹窗与首页展示，彻底规避外链封面在并发加载时 SSL 中断导致的裂图。
+// 提示词封面：优先加载真实 coverUrl，加载失败（裂图）时回退到内联 SVG 占位图。
+// 内联 SVG 零网络请求，作为兜底，保证任何情况下都不出现裂图。
+
+import { useEffect, useState } from "react";
 
 const PLACEHOLDER_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" width="400" height="300">
   <defs>
@@ -35,6 +37,8 @@ const PLACEHOLDER_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40
 
 export const PROMPT_PLACEHOLDER = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(PLACEHOLDER_SVG)}`;
 
-export function PromptCover({ alt = "", className }: { alt?: string; className?: string }) {
-    return <img src={PROMPT_PLACEHOLDER} alt={alt} className={className} />;
+export function PromptCover({ src, alt = "", className }: { src?: string; alt?: string; className?: string }) {
+    const [currentSrc, setCurrentSrc] = useState(src || PROMPT_PLACEHOLDER);
+    useEffect(() => setCurrentSrc(src || PROMPT_PLACEHOLDER), [src]);
+    return <img src={currentSrc} alt={alt} className={className} onError={() => setCurrentSrc(PROMPT_PLACEHOLDER)} />;
 }

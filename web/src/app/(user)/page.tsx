@@ -7,7 +7,7 @@ import { nanoid } from "nanoid";
 import { useRouter } from "next/navigation";
 
 import { fetchPrompts, type Prompt } from "@/services/api/prompts";
-import { PROMPT_PLACEHOLDER } from "@/components/prompts/prompt-cover";
+import { PromptCover, PROMPT_PLACEHOLDER } from "@/components/prompts/prompt-cover";
 import { cn } from "@/lib/utils";
 import { uploadAssetMediaFile } from "@/services/file-storage";
 import { uploadImage } from "@/services/image-storage";
@@ -191,7 +191,7 @@ export default function IndexPage() {
                                     index === 3 && "md:col-span-2",
                                 )}
                             >
-                                <img src={PROMPT_PLACEHOLDER} alt={item.title} className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.03]" />
+                                <PromptCover src={item.coverUrl} alt={item.title} className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.03]" />
                                 <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 via-black/35 to-transparent p-4 text-white">
                                     <div className="mb-2 flex flex-wrap gap-1.5">
                                         {item.tags.slice(0, 2).map((tag) => (
@@ -219,9 +219,10 @@ export default function IndexPage() {
             />
             <Image.PreviewGroup
                 items={promptShowcase.map((item) => ({
-                    src: PROMPT_PLACEHOLDER,
+                    src: item.coverUrl,
                     alt: item.title,
                 }))}
+                fallback={PROMPT_PLACEHOLDER}
                 preview={{
                     open: previewOpen,
                     current: previewIndex,
