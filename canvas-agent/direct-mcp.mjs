@@ -203,10 +203,18 @@ async function submitVideoTask({ prompt, channelId, model, seconds, aspectRatio,
     const cid = clientTaskId || ("client_video_task_" + Date.now() + "-" + Math.random().toString(36).slice(2, 8));
     const refs = (Array.isArray(imageUrls) ? imageUrls : []).filter(Boolean);
     const hasFrames = Boolean(firstFrame || lastFrame);
+    // qnaigc/七牛 Kling 上游 mode 只接受 std/pro/4k；画布通用语义 text/reference/keyframe 会被 oneof 校验拒绝。
+    // 与前端 normalizeKlingV3Mode 对齐：仅保留 4k/pro，其余一律 std。
+    const isKling = /kling/i.test(mdl);
+    let resolvedMode = mode || (hasFrames ? "keyframe" : refs.length ? "reference" : "text");
+    if (isKling) {
+        const m = String(resolvedMode).toLowerCase();
+        resolvedMode = m === "4k" || m === "pro" ? m : "std";
+    }
     const body = {
         model: mdl,
         prompt,
-        mode: mode || (hasFrames ? "keyframe" : refs.length ? "reference" : "text"),
+        mode: resolvedMode,
         seconds: String(Math.min(12, Math.max(4, Math.floor(Number(seconds) || cfg.seconds)))),
         aspect_ratio: aspectRatio || cfg.aspectRatio,
         ...(refs.length ? { images: refs } : {}),

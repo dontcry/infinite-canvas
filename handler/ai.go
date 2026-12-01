@@ -620,7 +620,10 @@ func resolveAIProxyPath(channel model.ModelChannel, modelName string, path strin
 }
 
 func isCogVideoX3Model(modelName string) bool {
-	return strings.EqualFold(strings.TrimSpace(modelName), "cogvideox-3")
+	name := strings.ToLower(strings.TrimSpace(modelName))
+	// cogvideox-flash 与 cogvideox-3 同属智谱 CogVideoX 视频协议：
+	// 提交 POST /videos/generations，轮询 GET /async-result/{taskID}。
+	return name == "cogvideox-3" || name == "cogvideox-flash"
 }
 
 func isAgnesVideoModel(modelName string) bool {

@@ -1136,6 +1136,10 @@ async function createCanvasImageTaskRequest(config: AiConfig & { seedIndex?: num
         const body: Record<string, unknown> = {
             model: config.model,
             prompt: withPromptGuard(config, withSystemPrompt(config, prompt)),
+            // AI-Coding 上游只认顶层 image；仅给 extra_body.image 会被忽略并走文生图（t2i），参考图失效。
+            // 顶层 image 取第一张，image_urls 给全部；extra_body.image 保留兼容其他 agnes 上游。
+            image: imageUrls[0],
+            ...(imageUrls.length > 1 ? { image_urls: imageUrls } : {}),
             extra_body: { image: imageUrls },
         };
         applyAgnesImageSize(body, config, params);
@@ -1546,8 +1550,11 @@ async function requestAgnesImageEdit(config: AiConfig & { seedIndex?: number; se
     const body: Record<string, unknown> = {
         model: config.model,
         prompt: withPromptGuard(config, withSystemPrompt(config, prompt)),
+        // AI-Coding 上游只认顶层 image；仅给 extra_body.image 会走 t2i，参考图失效。
+        image: imageUrls[0],
+        ...(imageUrls.length > 1 ? { image_urls: imageUrls } : {}),
         extra_body: {
-            image: imageUrls, // 👈 核心对齐：官方文档参考图参数 extra_body.image 数组
+            image: imageUrls, // 保留兼容其他 agnes 上游
         },
     };
     applyAgnesImageSize(body, config, params);

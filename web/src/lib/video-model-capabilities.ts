@@ -5,7 +5,9 @@ export function modelKey(modelName: string) {
 export const SEEDANCE_25_FLASH = /^(?:doubao-)?seedance-2-5-flash$/;
 
 export function isCogVideoX3Model(modelName: string) {
-    return modelKey(modelName) === "cogvideox-3";
+    const key = modelKey(modelName);
+    // cogvideox-flash 与 cogvideox-3 共用智谱 /videos/generations + /async-result 协议。
+    return key === "cogvideox-3" || key === "cogvideox-flash";
 }
 
 export function isAgnesVideoV25Model(modelName: string) {
