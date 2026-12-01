@@ -403,7 +403,8 @@ async function createAgnesVideoV25RequestBody(config: AiConfig, model: string, p
         prompt,
         mode: hasFrames ? "keyframe" : hasReferences ? "reference" : "text",
         seconds: String(Math.min(12, Math.max(4, Math.floor(Number(config.videoSeconds) || 5)))),
-        size: "720P",
+        // AI-Coding (agnes-video-2.5-flash) 不接受 size 枚举（plugin_usage_invalid）；
+        // 画幅由 aspect_ratio 表达，分辨率由上游按默认 720P 决定，故不传 size。
         aspect_ratio: ratio === "adaptive" ? "16:9" : ratio,
     };
     if (input.firstFrame) body.first_frame = await agnesVideoV25ReferenceUrl(input.firstFrame);
