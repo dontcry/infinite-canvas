@@ -78,9 +78,17 @@ async function getImageConfig() {
     };
 }
 
+// 判断是否为 Agnes 系图片/视频模型（AI-Coding 渠道）。前端对 agnes-image 的参考图
+// 使用 extra_body.image=[dataUrl...]；对 agnes-video 使用 mode/seconds/aspect_ratio。
+function isAgnesModel(m) {
+    return /^agnes-(image|video)/i.test(String(m || ""));
+}
+
 // 提交画布图片生成任务。关键：本地渠道必须走 X-User-Model-Channel-ID 头，
 // 否则 admin 账号会被当成 remote 渠道而报「没有可用模型渠道」。
-async function submitImageTask({ prompt, channelId, model, size, count, nodeId, sourceId, clientTaskId }) {
+// 后端 readCanvasTaskAIRequest 是透明代理：request 内任意字段原样透传上游，
+// 因此参考图/图生图参数（image / extra_body.image）可直接在此构造，无需改后端。
+async function submitImageTask({ prompt, channelId, model, size, count, nodeId, sourceId, clientTaskId, imageUrls, image }) {
     const cfg = await getImageConfig();
     const ch = channelId || cfg.channelId;
     const mdl = model || cfg.model;
@@ -90,6 +98,24 @@ async function submitImageTask({ prompt, channelId, model, size, count, nodeId, 
     if (!mdl) throw new Error("未配置图片模型（imageModel）");
     if (!prompt) throw new Error("缺少 prompt");
     const cid = clientTaskId || ("mcp-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8));
+    const refs = (Array.isArray(imageUrls) && imageUrls.length) ? imageUrls : (image ? [image] : []);
+    let aiRequest = { model: mdl, prompt, size: sz, n };
+    if (refs.length) {
+        if (isAgnesModel(mdl)) {
+            // AI-Coding(agnes-image) 上游实测只认顶层 image=<dataUrl>；extra_body.image 会被忽略走 t2i。
+            // 顶层 image 与 extra_body.image 同时给出，兼顾画布前端语义与其他 agnes 上游。
+            aiRequest = {
+                model: mdl,
+                prompt,
+                image: refs[0],
+                ...(refs.length > 1 ? { image_urls: refs } : {}),
+                extra_body: { image: refs },
+            };
+        } else {
+            // 通用 OpenAI 兼容图生图：顶层 image=<dataUrl>（已实测上游支持）
+            aiRequest = { model: mdl, prompt, image: refs[0], ...(refs.length > 1 ? { image_urls: refs } : {}) };
+        }
+    }
     const body = {
         endpoint: "/images/generations",
         source: "canvas",
@@ -97,7 +123,7 @@ async function submitImageTask({ prompt, channelId, model, size, count, nodeId, 
         sourceId: sourceId || PROJECT_ID || "",
         clientTaskId: cid,
         prompt,
-        request: { model: mdl, prompt, size: sz, n },
+        request: aiRequest,
     };
     const headers = { "X-User-Model-Channel-ID": ch };
     const res = await fetch(BASE_URL + "/api/v1/canvas/image-tasks", {
@@ -128,6 +154,101 @@ async function getImageTask(taskId) {
         prompt: d.prompt || null,
         model: d.model || null,
         error: d.error || d.errorDetails || d.error_message || null,
+        raw: d,
+    };
+}
+
+// 读取账号视频配置，作为视频工具默认值
+async function getVideoConfig() {
+    const r = await api("/api/v1/user-config");
+    if (r.code !== 0) throw new Error("读取用户配置失败: " + (r.msg || ""));
+    const mc = r.data?.modelConfig || {};
+    const size = String(mc.videoSize || "");
+    return {
+        channelId: mc.videoChannelId || mc.activeChannelId || "",
+        model: mc.videoModel || "",
+        seconds: Number(mc.videoSeconds || 5) || 5,
+        aspectRatio: size === "720x1280" ? "9:16" : size === "1080x1920" ? "9:16" : "16:9",
+        size,
+    };
+}
+
+// 递归提取视频 URL（兼容 video_url / url / data[].url / metadata.url / video_result[].url）
+function findVideoURL(value, depth = 0) {
+    if (depth > 8 || value == null) return null;
+    if (typeof value === "string") {
+        const s = value.trim();
+        return /^https?:\/\//i.test(s) || s.startsWith("data:video/") ? s : null;
+    }
+    if (Array.isArray(value)) {
+        for (const item of value) { const u = findVideoURL(item, depth + 1); if (u) return u; }
+        return null;
+    }
+    if (typeof value === "object") {
+        for (const key of ["video_url", "url", "video", "data", "metadata", "video_result", "result", "output"]) {
+            const u = findVideoURL(value[key], depth + 1); if (u) return u;
+        }
+    }
+    return null;
+}
+
+// 通过画布后端代理 POST /api/v1/videos 提交视频任务（统一走画布，与前端 accountProxy 模式一致）
+async function submitVideoTask({ prompt, channelId, model, seconds, aspectRatio, imageUrls, firstFrame, lastFrame, mode, extraBody, clientTaskId, sourceId }) {
+    const cfg = await getVideoConfig();
+    const ch = channelId || cfg.channelId;
+    const mdl = model || cfg.model;
+    if (!ch) throw new Error("未配置视频渠道（videoChannelId）");
+    if (!mdl) throw new Error("未配置视频模型（videoModel）");
+    if (!prompt) throw new Error("缺少 prompt");
+    const cid = clientTaskId || ("client_video_task_" + Date.now() + "-" + Math.random().toString(36).slice(2, 8));
+    const refs = (Array.isArray(imageUrls) ? imageUrls : []).filter(Boolean);
+    const hasFrames = Boolean(firstFrame || lastFrame);
+    const body = {
+        model: mdl,
+        prompt,
+        mode: mode || (hasFrames ? "keyframe" : refs.length ? "reference" : "text"),
+        seconds: String(Math.min(12, Math.max(4, Math.floor(Number(seconds) || cfg.seconds)))),
+        aspect_ratio: aspectRatio || cfg.aspectRatio,
+        ...(refs.length ? { images: refs } : {}),
+        ...(firstFrame ? { first_frame: firstFrame } : {}),
+        ...(lastFrame ? { last_frame: lastFrame } : {}),
+        ...(extraBody && typeof extraBody === "object" ? extraBody : {}),
+    };
+    const res = await fetch(BASE_URL + "/api/v1/videos", {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer " + token,
+            "X-User-Model-Channel-ID": ch,
+            "X-Client-Video-Task-ID": cid,
+            "X-Video-Task-Source": "canvas",
+            "X-Video-Task-Source-ID": sourceId || PROJECT_ID || "",
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(60_000),
+    });
+    const text = await res.text();
+    let data;
+    try { data = JSON.parse(text); } catch { data = text; }
+    if (!res.ok || data?.code !== 0) {
+        throw new Error("提交视频失败: " + (typeof data === "string" ? data.slice(0, 300) : (data?.msg || JSON.stringify(data).slice(0, 300))));
+    }
+    const d = data.data || {};
+    return { taskId: d.id || d.task_id || cid, requestBody: body, ...d };
+}
+
+async function getVideoTask(taskId) {
+    if (!taskId) throw new Error("缺少 taskId");
+    const r = await api("/api/v1/videos/" + encodeURIComponent(taskId));
+    if (r.code !== 0) throw new Error("查询视频任务失败: " + (r.msg || ""));
+    const d = r.data || {};
+    return {
+        taskId: d.id || taskId,
+        status: d.status || null,
+        progress: d.progress ?? null,
+        url: findVideoURL(d),
+        model: d.model || null,
+        error: d.error || d.errorDetails || null,
         raw: d,
     };
 }
@@ -237,6 +358,8 @@ const TOOLS = [
                 count: { type: "number", description: "生成数量 1-4，可选；默认取用户配置" },
                 nodeId: { type: "string", description: "关联画布节点 ID，可选" },
                 sourceId: { type: "string", description: "来源项目 ID，可选；默认取 CANVAS_PROJECT_ID" },
+                imageUrls: { type: "array", items: { type: "string" }, description: "参考图 data URL 数组（图生图）。Agnes 模型走 extra_body.image；其他模型走顶层 image/image_urls。与 image 二选一。" },
+                image: { type: "string", description: "单张参考图 data URL（图生图，顶层 image 字段）。与 imageUrls 二选一。" },
             },
             required: ["prompt"],
         },
@@ -263,6 +386,65 @@ const TOOLS = [
                 count: { type: "number", description: "生成数量 1-4，可选" },
                 timeoutSeconds: { type: "number", description: "最长等待秒数，默认 180" },
                 pollIntervalMs: { type: "number", description: "轮询间隔毫秒，默认 3000" },
+                imageUrls: { type: "array", items: { type: "string" }, description: "参考图 data URL 数组（图生图），同 generate_image" },
+                image: { type: "string", description: "单张参考图 data URL（图生图），同 generate_image" },
+            },
+            required: ["prompt"],
+        },
+    },
+    {
+        name: "get_video_config",
+        description: "读取当前画布账号的视频生成配置（视频渠道 ID、模型、时长、画幅）。用于视频生成前确认。",
+        inputSchema: { type: "object", properties: {} },
+    },
+    {
+        name: "generate_video",
+        description: "通过无限画布后端代理 POST /api/v1/videos 提交视频生成任务（统一走画布渠道与计费，与前端工作台 accountProxy 模式一致）。支持文生视频、图生视频/参考图、首尾帧。返回 taskId，随后用 get_video_task 查询。会产生计费。",
+        inputSchema: {
+            type: "object",
+            properties: {
+                prompt: { type: "string", description: "视频提示词（必填）" },
+                channelId: { type: "string", description: "视频渠道 ID，可选；默认取用户配置 videoChannelId" },
+                model: { type: "string", description: "视频模型名，可选；默认取用户配置 videoModel（如 cogvideox-flash、agnes-video-2.5-flash）" },
+                seconds: { type: "number", description: "时长秒数 4-12，可选；默认取用户配置" },
+                aspectRatio: { type: "string", description: "画幅，如 16:9 / 9:16，可选；默认取用户配置" },
+                mode: { type: "string", description: "模式 text/reference/keyframe，可选；默认按参考图/首尾帧自动推断" },
+                imageUrls: { type: "array", items: { type: "string" }, description: "参考图 data URL 数组（图生视频），可选" },
+                firstFrame: { type: "string", description: "首尾帧之首帧 data URL，可选" },
+                lastFrame: { type: "string", description: "首尾帧之尾帧 data URL，可选" },
+                extraBody: { type: "object", description: "额外透传给上游的字段（如 size、seconds 特殊枚举），可选" },
+                sourceId: { type: "string", description: "来源项目 ID，可选" },
+            },
+            required: ["prompt"],
+        },
+    },
+    {
+        name: "get_video_task",
+        description: "查询视频生成任务状态与结果视频 URL。status 为 completed/succeeded 时 url 字段为视频地址（兼容 video_url/data[].url/metadata.url/video_result[].url）。",
+        inputSchema: {
+            type: "object",
+            properties: { taskId: { type: "string", description: "generate_video 返回的 taskId" } },
+            required: ["taskId"],
+        },
+    },
+    {
+        name: "generate_video_wait",
+        description: "提交视频生成并轮询直到完成（一步到位）。视频耗时较长，默认最多等待 600 秒。返回最终 status、视频 URL、模型与提示词。会产生计费。",
+        inputSchema: {
+            type: "object",
+            properties: {
+                prompt: { type: "string", description: "视频提示词（必填）" },
+                channelId: { type: "string", description: "视频渠道 ID，可选" },
+                model: { type: "string", description: "视频模型名，可选" },
+                seconds: { type: "number", description: "时长秒数 4-12，可选" },
+                aspectRatio: { type: "string", description: "画幅，可选" },
+                mode: { type: "string", description: "模式，可选" },
+                imageUrls: { type: "array", items: { type: "string" }, description: "参考图 data URL 数组，可选" },
+                firstFrame: { type: "string", description: "首帧 data URL，可选" },
+                lastFrame: { type: "string", description: "尾帧 data URL，可选" },
+                extraBody: { type: "object", description: "额外透传字段，可选" },
+                timeoutSeconds: { type: "number", description: "最长等待秒数，默认 600" },
+                pollIntervalMs: { type: "number", description: "轮询间隔毫秒，默认 5000" },
             },
             required: ["prompt"],
         },
@@ -320,6 +502,7 @@ async function handleCall(name, args) {
         const t = await submitImageTask({
             prompt: args.prompt, channelId: args.channelId, model: args.model, size: args.size,
             count: args.count, nodeId: args.nodeId, sourceId: args.sourceId || pid,
+            imageUrls: args.imageUrls, image: args.image,
         });
         return textResult({ ok: true, submitted: true, taskId: t.taskId, task: t });
     }
@@ -329,6 +512,7 @@ async function handleCall(name, args) {
     if (name === "generate_image_wait") {
         const t = await submitImageTask({
             prompt: args.prompt, channelId: args.channelId, model: args.model, size: args.size, count: args.count,
+            imageUrls: args.imageUrls, image: args.image,
         });
         const timeoutMs = (args.timeoutSeconds || 180) * 1000;
         const interval = args.pollIntervalMs || 3000;
@@ -343,6 +527,42 @@ async function handleCall(name, args) {
         return textResult({
             ok, taskId: t.taskId, status: last?.status || "timeout", progress: last?.progress ?? null,
             url: last?.url || null, prompt: args.prompt, model: args.model || (await getImageConfig()).model,
+            error: last?.error || null,
+        });
+    }
+    if (name === "get_video_config") {
+        return textResult({ ok: true, config: await getVideoConfig() });
+    }
+    if (name === "generate_video") {
+        const t = await submitVideoTask({
+            prompt: args.prompt, channelId: args.channelId, model: args.model, seconds: args.seconds,
+            aspectRatio: args.aspectRatio, mode: args.mode, imageUrls: args.imageUrls, firstFrame: args.firstFrame,
+            lastFrame: args.lastFrame, extraBody: args.extraBody, sourceId: args.sourceId || pid,
+        });
+        return textResult({ ok: true, submitted: true, taskId: t.taskId, requestBody: t.requestBody, task: t });
+    }
+    if (name === "get_video_task") {
+        return textResult({ ok: true, ...(await getVideoTask(args.taskId)) });
+    }
+    if (name === "generate_video_wait") {
+        const t = await submitVideoTask({
+            prompt: args.prompt, channelId: args.channelId, model: args.model, seconds: args.seconds,
+            aspectRatio: args.aspectRatio, mode: args.mode, imageUrls: args.imageUrls, firstFrame: args.firstFrame,
+            lastFrame: args.lastFrame, extraBody: args.extraBody,
+        });
+        const timeoutMs = (args.timeoutSeconds || 600) * 1000;
+        const interval = args.pollIntervalMs || 5000;
+        const deadline = Date.now() + timeoutMs;
+        let last = null;
+        while (Date.now() < deadline) {
+            await sleep(interval);
+            last = await getVideoTask(t.taskId);
+            if (["completed", "succeeded", "success", "failed", "error"].includes(String(last.status || "").toLowerCase())) break;
+        }
+        const ok = ["completed", "succeeded", "success"].includes(String(last?.status || "").toLowerCase());
+        return textResult({
+            ok, taskId: t.taskId, status: last?.status || "timeout", progress: last?.progress ?? null,
+            url: last?.url || null, prompt: args.prompt, model: args.model || (await getVideoConfig()).model,
             error: last?.error || null,
         });
     }
