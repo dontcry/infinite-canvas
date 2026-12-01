@@ -222,7 +222,7 @@ export default function PromptsPage() {
                                         isAdmin ? (
                                             adminActions(item)
                                         ) : (
-                                            <Button size="small" icon={<FolderPlus className="size-3.5" />} onClick={() => savePromptAsset(item)}>
+                                            <Button size="small" icon={<FolderAddOutlined />} onClick={() => savePromptAsset(item)}>
                                                 加入我的素材
                                             </Button>
                                         )
