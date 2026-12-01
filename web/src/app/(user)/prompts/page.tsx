@@ -1,6 +1,7 @@
 "use client";
 
-import { DeleteOutlined, EditOutlined, FolderAddOutlined, Search } from "@ant-design/icons";
+import { DeleteOutlined, EditOutlined, FolderAddOutlined } from "@ant-design/icons";
+import { Search } from "lucide-react";
 import { type UIEvent, useEffect, useState } from "react";
 import { App, Button, Empty, Form, Input, Modal, Popconfirm, Select, Space, Spin, Tag, Tooltip } from "antd";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
