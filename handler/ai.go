@@ -194,9 +194,12 @@ func proxyAIRequest(w http.ResponseWriter, r *http.Request, path string) {
 		return
 	}
 	body, contentType, upstreamPath = prepared.body, prepared.contentType, prepared.path
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, service.BuildModelChannelURL(channel, upstreamPath), bytes.NewReader(body))
+	// 用 resolveAIProxyURL 而非 BuildModelChannelURL：让 protocol adapter 的 url 钩子
+	// 能重写完整 URL（如百炼生图需取 scheme+host 拼原生 /api/v1/services/... 路径）。
+	requestURL := resolveAIProxyURL(channel, modelName, upstreamPath)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, requestURL, bytes.NewReader(body))
 	if err != nil {
-		log.Printf("AI proxy build request failed: url=%s err=%v", service.BuildModelChannelURL(channel, upstreamPath), err)
+		log.Printf("AI proxy build request failed: url=%s err=%v", requestURL, err)
 		Fail(w, "AI 接口请求失败")
 		return
 	}

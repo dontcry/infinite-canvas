@@ -399,6 +399,20 @@ var builtinAIProtocols = []aiProtocolAdapter{
 		},
 	},
 	{
+		// 百炼生图：compatible-mode 无 OpenAI 标准生图路径（404），
+		// 直接走百炼原生 multimodal-generation/generation，无需外部桥。
+		id: "model:bailian-image",
+		url: bailianImageURL,
+		path: func(channel model.ModelChannel, modelName string, path string) (string, bool) {
+			if isBailianImageChannel(channel) && isBailianImageModel(modelName) &&
+				(path == "/images/generations" || path == "/images/edits") {
+				return bailianImageNativePath, true
+			}
+			return path, false
+		},
+		prepare: prepareBailianImageRequest,
+	},
+	{
 		id:   service.ModelChannelProtocolOpenAI,
 		path: func(_ model.ModelChannel, _ string, path string) (string, bool) { return path, true },
 	},

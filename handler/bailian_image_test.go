@@ -1,0 +1,153 @@
+package handler
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/tigerowo/infinite-canvas/model"
+)
+
+const bailianTestBaseURL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+
+// 画布生图任务链路：proxyAIRequest 先用 path 钩子改写路径，再用 url 钩子构造完整 URL。
+// 这里把两步串起来验证，确保百炼生图打到原生接口而不是 compatible-mode/v1 下的 404 路径。
+func TestBailianImagePathAndURL(t *testing.T) {
+	channel := model.ModelChannel{Protocol: "openai", BaseURL: bailianTestBaseURL}
+	for _, modelName := range []string{"qwen-image-3.0-pro", "qwen-image-3.0", "qwen-image-2.1-pro", "z-image-turbo"} {
+		t.Run(modelName, func(t *testing.T) {
+			for _, endpoint := range []string{"/images/generations", "/images/edits"} {
+				upstreamPath := resolveAIProxyPath(channel, modelName, endpoint)
+				if upstreamPath != bailianImageNativePath {
+					t.Fatalf("path for %s: got %q, want %q", endpoint, upstreamPath, bailianImageNativePath)
+				}
+				got := resolveAIProxyURL(channel, modelName, upstreamPath)
+				want := "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+				if got != want {
+					t.Fatalf("URL for %s: got %q, want %q", endpoint, got, want)
+				}
+			}
+		})
+	}
+}
+
+// URL 钩子也兼容直接传原始端点（未经过 path 钩子），防止其他调用路径遗漏。
+func TestBailianImageURLRawEndpoint(t *testing.T) {
+	channel := model.ModelChannel{Protocol: "openai", BaseURL: " https://dashscope.aliyuncs.com/compatible-mode/v1/ "}
+	got := resolveAIProxyURL(channel, "qwen-image-3.0", "/images/generations")
+	want := "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// 非百炼渠道（即使模型名命中）与非百炼模型都不应被改写。
+func TestBailianImageNoImpactOnOthers(t *testing.T) {
+	// 普通 OpenAI 渠道不应被百炼 adapter 改写。
+	channel := model.ModelChannel{Protocol: "openai", BaseURL: "https://api.openai.com/v1"}
+	for _, endpoint := range []string{"/images/generations", "/images/edits", "/chat/completions"} {
+		if got := resolveAIProxyPath(channel, "qwen-image-3.0", endpoint); got != endpoint {
+			t.Errorf("openai channel: path got %q, want %q", got, endpoint)
+		}
+		if got := resolveAIProxyURL(channel, "qwen-image-3.0", endpoint); got == "" {
+			t.Errorf("openai channel: empty URL for %s", endpoint)
+		}
+	}
+	// Ark 既有的 edits -> generations 改写不受影响。
+	ark := model.ModelChannel{Protocol: "ark", BaseURL: "https://ark.cn-beijing.volces.com/api/v3"}
+	if got := resolveAIProxyPath(ark, "qwen-image-3.0", "/images/edits"); got != "/images/generations" {
+		t.Fatalf("ark edits rewrite broken: got %q", got)
+	}
+	// 百炼渠道但非生图模型，保持默认路径。
+	bailian := model.ModelChannel{Protocol: "openai", BaseURL: bailianTestBaseURL}
+	if got := resolveAIProxyPath(bailian, "qwen-plus", "/chat/completions"); got != "/chat/completions" {
+		t.Fatalf("non-image model path: got %q", got)
+	}
+}
+
+func TestBailianImagePrepareBody(t *testing.T) {
+	channel := model.ModelChannel{Protocol: "openai", BaseURL: bailianTestBaseURL}
+	input := aiProtocolRequest{
+		mode:        aiProtocolProxyRequest,
+		channel:     channel,
+		modelName:   "qwen-image-3.0-pro",
+		endpoint:    "/images/generations",
+		path:        bailianImageNativePath,
+		contentType: "application/json",
+		body:        []byte(`{"model":"qwen-image-3.0-pro","prompt":"一只橘猫","size":"1024x1024","n":1}`),
+	}
+	got, stop, err := prepareBailianImageRequest(input)
+	if err != nil || !stop {
+		t.Fatalf("got stop %v, error %v", stop, err)
+	}
+	if got.failureLabel != "阿里云百炼" {
+		t.Fatalf("failureLabel got %q", got.failureLabel)
+	}
+	if got.contentType != "application/json" {
+		t.Fatalf("contentType got %q", got.contentType)
+	}
+	var native struct {
+		Model      string `json:"model"`
+		Input      struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"messages"`
+		} `json:"input"`
+		Parameters struct {
+			PromptExtend bool   `json:"prompt_extend"`
+			Size         string `json:"size"`
+		} `json:"parameters"`
+	}
+	if err := json.Unmarshal(got.body, &native); err != nil {
+		t.Fatalf("unmarshal native body: %v", err)
+	}
+	if native.Model != "qwen-image-3.0-pro" {
+		t.Fatalf("model got %q", native.Model)
+	}
+	if len(native.Input.Messages) != 1 || native.Input.Messages[0].Role != "user" ||
+		len(native.Input.Messages[0].Content) != 1 || native.Input.Messages[0].Content[0].Text != "一只橘猫" {
+		t.Fatalf("messages mismatch: %+v", native.Input.Messages)
+	}
+	if !native.Parameters.PromptExtend || native.Parameters.Size != "1024*1024" {
+		t.Fatalf("parameters mismatch: %+v", native.Parameters)
+	}
+}
+
+func TestPrepareBailianImageRequestChain(t *testing.T) {
+	channel := model.ModelChannel{Protocol: "openai", BaseURL: bailianTestBaseURL}
+	got, provider, err := prepareAIProtocolRequest(aiProtocolRequest{
+		mode:        aiProtocolProxyRequest,
+		channel:     channel,
+		modelName:   "z-image-turbo",
+		endpoint:    "/images/generations",
+		path:        bailianImageNativePath,
+		contentType: "application/json",
+		body:        []byte(`{"model":"z-image-turbo","prompt":"a cat","size":"1024x1024"}`),
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if provider != "model:bailian-image" {
+		t.Fatalf("provider got %q", provider)
+	}
+	if got.failureLabel != "阿里云百炼" {
+		t.Fatalf("failureLabel got %q", got.failureLabel)
+	}
+}
+
+func TestNormalizeBailianSize(t *testing.T) {
+	tests := map[string]string{
+		"1024x1024": "1024*1024",
+		"1024X1024": "1024*1024",
+		"2048*2048": "2048*2048",
+		"":          "1024*1024",
+		"  ":        "1024*1024",
+	}
+	for in, want := range tests {
+		if got := normalizeBailianSize(in); got != want {
+			t.Errorf("normalizeBailianSize(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
