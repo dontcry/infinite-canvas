@@ -414,6 +414,18 @@ var builtinAIProtocols = []aiProtocolAdapter{
 		copyResponse:  copyBailianImageResponse,
 	},
 	{
+		// 硅基流动图生图专用模型（Qwen-Image-Edit 系列）：上游无 /images/edits，
+		// 走 /images/generations + image=<data URL>。
+		id: "model:silicon-image-edit",
+		path: func(channel model.ModelChannel, modelName string, path string) (string, bool) {
+			if isSiliconImageChannel(channel) && isSiliconImageModel(modelName) && path == "/images/edits" {
+				return "/images/generations", true
+			}
+			return path, false
+		},
+		prepare: prepareSiliconImageRequest,
+	},
+	{
 		id:   service.ModelChannelProtocolOpenAI,
 		path: func(_ model.ModelChannel, _ string, path string) (string, bool) { return path, true },
 	},
