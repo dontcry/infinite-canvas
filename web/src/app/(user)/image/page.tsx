@@ -794,11 +794,12 @@ export default function ImagePage() {
         const nextLogs = logs.filter((log) => !selectedLogIds.includes(log.id));
         const imageKeys = disposableLogStorageKeys(deletedLogs, nextLogs);
         const previewKeys = deletedLogs.flatMap((log) => log.images.map((image) => `image-result:${image.id}`));
-        void Promise.all([deleteBackendImageTasks(deletedLogs), deleteAccountImageLogs(deletedLogs), deleteStoredImages(imageKeys), deleteImagePreviews(previewKeys), ...deletedLogs.map((log) => logStore.removeItem(log.id))]).then(async () => {
+        void Promise.all([deleteBackendImageTasks(deletedLogs), deleteAccountImageLogs(deletedLogs), deleteStoredImages(imageKeys), deleteImagePreviews(previewKeys), ...deletedLogs.map((log) => logStore.removeItem(log.id))]).then(() => {
             setLogs(nextLogs);
             setReferences((value) => value.filter((item) => !item.storageKey || !imageKeys.includes(item.storageKey)));
-            await persistImageHistory(nextLogs, categories);
-            await refreshLogs();
+            // 删除走增量：deleteAccountImageLogs 已软删服务器记录，本地记录也已删除。
+            // 不再 persistImageHistory（整包 upsert 全历史）+ refreshLogs（全量重读），
+            // 否则每删一条就要 POST 整个历史镜像，历史越多越慢。
         });
         if (previewLog && selectedLogIds.includes(previewLog.id)) {
             setPreviewLog(null);
@@ -822,10 +823,9 @@ export default function ImagePage() {
                 await Promise.all([deleteBackendImageTasks([log]), deleteAccountImageLogs([log]), deleteStoredImages(imageKeys), deleteImagePreviews(previewKeys), logStore.removeItem(log.id)]);
                 setLogs(nextLogs);
                 setReferences((value) => value.filter((item) => !item.storageKey || !imageKeys.includes(item.storageKey)));
-                await persistImageHistory(nextLogs, categories);
                 setSelectedLogIds((value) => value.filter((id) => id !== log.id));
                 if (previewLog?.id === log.id) setPreviewLog(null);
-                await refreshLogs();
+                // 删除走增量：不再 persistImageHistory + refreshLogs，避免每次删除全量同步 8 秒卡顿。
             },
         });
     };
