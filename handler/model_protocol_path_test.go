@@ -43,6 +43,8 @@ func TestModelProtocolProxyPathContract(t *testing.T) {
 		{"openai plan URL unchanged", "openai", "https://api.example/API/PLAN/V3", "deployment-id", "/videos", "/videos"},
 		{"ark create", "ark", "https://ark.cn-beijing.volces.com/api/v3", "doubao-seedance-2.0", "/videos", "/contents/generations/tasks"},
 		{"ark poll", "ark", "https://ark.cn-beijing.volces.com/api/plan/v3", "doubao-seedance-2.0", "/videos/task a?b", "/contents/generations/tasks/task a?b"},
+		{"ark image edit to generations", "ark", "https://ark.cn-beijing.volces.com/api/v3", "doubao-seedream-5-5-261028", "/images/edits", "/images/generations"},
+		{"ark image generations unchanged", "ark", "https://ark.cn-beijing.volces.com/api/v3", "doubao-seedream-5-5-261028", "/images/generations", "/images/generations"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

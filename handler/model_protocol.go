@@ -366,6 +366,11 @@ var builtinAIProtocols = []aiProtocolAdapter{
 			if strings.HasPrefix(path, "/videos/") && !strings.HasSuffix(path, "/content") {
 				return "/contents/generations/tasks/" + strings.TrimPrefix(path, "/videos/"), true
 			}
+			// 方舟 Seedream 图生图没有 /images/edits 端点，统一走 /images/generations，
+			// 参考图由 prepareArkSeedanceRequest 转成 image=data:...;base64 数组。
+			if path == "/images/edits" {
+				return "/images/generations", true
+			}
 			return path, true
 		},
 		prepare: prepareArkSeedanceRequest,
