@@ -410,7 +410,8 @@ var builtinAIProtocols = []aiProtocolAdapter{
 			}
 			return path, false
 		},
-		prepare: prepareBailianImageRequest,
+		prepare:       prepareBailianImageRequest,
+		copyResponse:  copyBailianImageResponse,
 	},
 	{
 		id:   service.ModelChannelProtocolOpenAI,

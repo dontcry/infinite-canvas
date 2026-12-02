@@ -151,3 +151,40 @@ func TestNormalizeBailianSize(t *testing.T) {
 		}
 	}
 }
+
+func TestReadBailianImageURLs(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		want    []string
+	}{
+		{
+			name:    "sync choices",
+			payload: `{"output":{"choices":[{"message":{"content":[{"image":"https://a.example/1.png"}]}}]}}`,
+			want:    []string{"https://a.example/1.png"},
+		},
+		{
+			name:    "async results",
+			payload: `{"output":{"results":[{"image_url":"https://a.example/2.png"}]}}`,
+			want:    []string{"https://a.example/2.png"},
+		},
+		{
+			name:    "error payload",
+			payload: `{"code":"InvalidApiKey","message":"bad"}`,
+			want:    nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := readBailianImageURLs([]byte(tt.payload))
+			if len(got) != len(tt.want) {
+				t.Fatalf("got %v, want %v", got, tt.want)
+			}
+			for i := range got {
+				if got[i] != tt.want[i] {
+					t.Fatalf("got %v, want %v", got, tt.want)
+				}
+			}
+		})
+	}
+}

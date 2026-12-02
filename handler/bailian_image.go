@@ -2,6 +2,8 @@ package handler
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
 	"strings"
 
 	"github.com/tigerowo/infinite-canvas/model"
@@ -114,4 +116,66 @@ func normalizeBailianSize(size string) string {
 		return "1024*1024"
 	}
 	return size
+}
+
+// readBailianImageURLs 从百炼原生响应中抠出图片 URL。
+// 同步接口：output.choices[].message.content[].image
+// 异步接口：output.results[].image_url / url / image
+func readBailianImageURLs(payload []byte) []string {
+	var resp struct {
+		Output struct {
+			Choices []struct {
+				Message struct {
+					Content []struct {
+						Image string `json:"image"`
+					} `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+			Results []map[string]any `json:"results"`
+		} `json:"output"`
+	}
+	if json.Unmarshal(payload, &resp) != nil {
+		return nil
+	}
+	var urls []string
+	for _, choice := range resp.Output.Choices {
+		for _, part := range choice.Message.Content {
+			if u := strings.TrimSpace(part.Image); u != "" {
+				urls = append(urls, u)
+			}
+		}
+	}
+	for _, result := range resp.Output.Results {
+		for _, key := range []string{"image_url", "url", "image"} {
+			if u, _ := result[key].(string); strings.TrimSpace(u) != "" {
+				urls = append(urls, strings.TrimSpace(u))
+				break
+			}
+		}
+	}
+	return urls
+}
+
+// copyBailianImageResponse 把百炼原生响应转成画布可识别的 OpenAI 生图格式。
+// 画布 collectImageCandidates 不递归 choices/message（除非 chat 场景），
+// 因此必须在 adapter 层完成转换，否则会报「图片接口没有返回图片」。
+func copyBailianImageResponse(w http.ResponseWriter, response *http.Response, request *http.Request, channel model.ModelChannel, logContext aiLogContext, onFailure func()) bool {
+	if !isBailianImageChannel(channel) || !isBailianImageModel(logContext.Model) {
+		return false
+	}
+	if !strings.Contains(request.URL.Path, "multimodal-generation/generation") {
+		return false
+	}
+	payload, _ := io.ReadAll(response.Body)
+	urls := readBailianImageURLs(payload)
+	if len(urls) == 0 {
+		// 非成功响应（如错误 JSON）原样写回，交给上层报错。
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(response.StatusCode)
+		_, _ = w.Write(payload)
+		saveAIProxyLog(logContext, response.StatusCode, string(payload), "")
+		return true
+	}
+	writeAPIMartImagesResponse(w, response.StatusCode, urls, logContext)
+	return true
 }
