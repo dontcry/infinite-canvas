@@ -3,6 +3,8 @@ import { executeParameterTranslation, findParameterTranslation, normalizeTransla
 
 import { isMiniMaxChannel, miniMaxModels } from "@/lib/minimax-video";
 import { dataUrlToFile, detectedImageMime, imageMime } from "@/lib/image-utils";
+import { normalizeModelImageSize } from "@/lib/model-image-size";
+import { humanizeImageError } from "@/lib/image-error-message";
 import { isKIESeedreamLayerDecompositionModel } from "@/lib/kie-models";
 import { isMimoChannel, mimoModels } from "@/lib/mimo-tts";
 import { modelChannelAttributionHeaders } from "@/lib/model-channel";
@@ -86,7 +88,7 @@ export class ImageRequestError extends Error {
     detail?: string;
 
     constructor(message: string, detail?: unknown) {
-        super(message);
+        super(humanizeImageError(message));
         this.name = "ImageRequestError";
         this.detail = formatErrorDetail(detail);
     }
@@ -172,7 +174,8 @@ function createImageRequestParams(config: AiConfig): ImageRequestParams {
     return {
         n: normalizeBoundedInteger(config.count, 1, 1, 15),
         quality,
-        size: resolveRequestSize(quality, config.size),
+        // 画布按 quality 折算出的尺寸可能超出某些上游模型的白名单/像素上限，按模型做最后规范化。
+        size: normalizeModelImageSize(config.model, config.size, resolveRequestSize(quality, config.size)),
         timeoutSeconds: IMAGE_REQUEST_TIMEOUT_SECONDS,
         streamPartialImages: normalizeBoundedInteger(config.streamPartialImages, 1, 0, 3),
     };
@@ -1022,8 +1025,18 @@ async function syncGeneratedImages(images: GeneratedImage[]) {
     }));
 }
 
+function humanizeCanvasTaskError(task: CanvasImageTask): CanvasImageTask {
+    const message = task.error?.message || task.error_detail || "";
+    if (!message) return task;
+    const humanized = humanizeImageError(message);
+    if (humanized === message) return task;
+    return task.error
+        ? { ...task, error: { ...task.error, message: humanized } }
+        : { ...task, error_detail: humanized };
+}
+
 async function syncCanvasImageTask(task: CanvasImageTask, resultId = task.started_at): Promise<CanvasImageTask> {
-    if (!["completed", "complete", "done", "succeeded", "success"].includes((task.status || "").toLowerCase())) return task;
+    if (!["completed", "complete", "done", "succeeded", "success"].includes((task.status || "").toLowerCase())) return humanizeCanvasTaskError(task);
     const urls = [...new Set([...(task.image_urls || []), task.image_url || task.url || ""].map((url) => url.trim()).filter(Boolean))];
     const imageStorage = await Promise.all(urls.map((url, index) => autoSyncImage(url, `${task.id}:${resultId}:${index}`, index === 0 ? task.storageKey : undefined, index === 0 ? task.mimeType : undefined)));
     if (!imageStorage.some(Boolean)) return task;
