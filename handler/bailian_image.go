@@ -1,8 +1,12 @@
 package handler
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"strings"
 
@@ -20,6 +24,16 @@ var bailianImageModels = map[string]bool{
 	"z-image-turbo":      true,
 	"wan2.7-image":       true,
 	"wan2.7-image-pro":   true,
+}
+
+// 百炼只有 qwen-image 系列支持图生图（content 里放 image + text）。
+// z-image-turbo / wan2.7-image 是纯文生图模型，传 image 会报
+// "Field 'text' is required in content item."，因此图生图请求对它们退化为文生图。
+var bailianImageEditModels = map[string]bool{
+	"qwen-image-3.0-pro":   true,
+	"qwen-image-3.0":       true,
+	"qwen-image-2.1-pro":   true,
+	"qwen-image-2.1-turbo": true,
 }
 
 const bailianImageNativePath = "/api/v1/services/aigc/multimodal-generation/generation"
@@ -69,7 +83,11 @@ func schemePrefix(base string) string {
 }
 
 // prepareBailianImageRequest 把 OpenAI 风格 body 转成百炼原生 body。
-// size: 1024x1024 -> 1024*1024；prompt 放进 input.messages[].content[].text。
+// 文生图：JSON body，prompt 放进 input.messages[].content[].text。
+// 图生图：multipart body（image 文件 + prompt/size），转成 content 里的
+// {"image": data:...;base64,...} + {"text": prompt}，百炼原生原生接口支持
+// data URL 输入图（qwen-image-3.0 系列 1-3 张、2.1 系列 1-10 张）。
+// size: 1024x1024 -> 1024*1024。
 func prepareBailianImageRequest(input aiProtocolRequest) (aiProtocolRequest, bool, error) {
 	if !isBailianImageChannel(input.channel) || !isBailianImageModel(input.modelName) {
 		return input, false, nil
@@ -79,25 +97,46 @@ func prepareBailianImageRequest(input aiProtocolRequest) (aiProtocolRequest, boo
 	}
 	input.failureLabel = "阿里云百炼"
 
-	var openai struct {
-		Model  string `json:"model"`
-		Prompt string `json:"prompt"`
-		Size   string `json:"size"`
-		N      int    `json:"n"`
+	var prompt, size string
+	var images []string
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(input.contentType)), "multipart/form-data") {
+		fields, imgs, err := parseBailianMultipartImages(input.body, input.contentType)
+		if err != nil {
+			return input, true, err
+		}
+		prompt = fields["prompt"]
+		size = fields["size"]
+		images = imgs
+	} else {
+		var openai struct {
+			Model  string `json:"model"`
+			Prompt string `json:"prompt"`
+			Size   string `json:"size"`
+			N      int    `json:"n"`
+		}
+		if err := json.Unmarshal(input.body, &openai); err != nil {
+			return input, true, err
+		}
+		prompt, size = openai.Prompt, openai.Size
 	}
-	if err := json.Unmarshal(input.body, &openai); err != nil {
-		return input, true, err
+
+	content := make([]any, 0, len(images)+1)
+	// 只有支持图生图的模型才把参考图放进 content；纯文生图模型退化处理。
+	if bailianImageEditModels[strings.ToLower(strings.TrimSpace(input.modelName))] {
+		for _, image := range images {
+			content = append(content, map[string]any{"image": image})
+		}
 	}
-	size := normalizeBailianSize(openai.Size)
+	content = append(content, map[string]any{"text": prompt})
 
 	msg := map[string]any{
 		"role":    "user",
-		"content": []any{map[string]any{"text": openai.Prompt}},
+		"content": content,
 	}
 	native := map[string]any{
 		"model":      input.modelName,
 		"input":      map[string]any{"messages": []any{msg}},
-		"parameters": map[string]any{"prompt_extend": true, "size": size},
+		"parameters": map[string]any{"prompt_extend": true, "size": normalizeBailianSize(size)},
 	}
 	body, err := json.Marshal(native)
 	if err != nil {
@@ -106,6 +145,53 @@ func prepareBailianImageRequest(input aiProtocolRequest) (aiProtocolRequest, boo
 	input.body = body
 	input.contentType = "application/json"
 	return input, true, nil
+}
+
+// parseBailianMultipartImages 从画布图生图 multipart 中提取文本字段与图片 data URL。
+func parseBailianMultipartImages(body []byte, contentType string) (map[string]string, []string, error) {
+	_, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return nil, nil, err
+	}
+	form, err := multipart.NewReader(bytes.NewReader(body), params["boundary"]).ReadForm(32 << 20)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer form.RemoveAll()
+
+	fields := map[string]string{}
+	for key, values := range form.Value {
+		if len(values) > 0 {
+			fields[key] = values[0]
+		}
+	}
+	var images []string
+	for _, key := range []string{"image", "image[]", "images"} {
+		for _, header := range form.File[key] {
+			file, err := header.Open()
+			if err != nil {
+				return nil, nil, err
+			}
+			data, err := io.ReadAll(file)
+			_ = file.Close()
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(data) == 0 {
+				continue
+			}
+			mimeType := strings.ToLower(strings.TrimSpace(strings.Split(header.Header.Get("Content-Type"), ";")[0]))
+			if !strings.HasPrefix(mimeType, "image/") {
+				if detected := strings.ToLower(strings.Split(http.DetectContentType(data), ";")[0]); strings.HasPrefix(detected, "image/") {
+					mimeType = detected
+				} else {
+					mimeType = "image/jpeg"
+				}
+			}
+			images = append(images, "data:"+mimeType+";base64,"+base64.StdEncoding.EncodeToString(data))
+		}
+	}
+	return fields, images, nil
 }
 
 func normalizeBailianSize(size string) string {

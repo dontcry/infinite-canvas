@@ -1,7 +1,10 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
+	"mime/multipart"
+	"strings"
 	"testing"
 
 	"github.com/tigerowo/infinite-canvas/model"
@@ -86,8 +89,8 @@ func TestBailianImagePrepareBody(t *testing.T) {
 		t.Fatalf("contentType got %q", got.contentType)
 	}
 	var native struct {
-		Model      string `json:"model"`
-		Input      struct {
+		Model string `json:"model"`
+		Input struct {
 			Messages []struct {
 				Role    string `json:"role"`
 				Content []struct {
@@ -186,5 +189,103 @@ func TestReadBailianImageURLs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// 图生图 multipart 请求必须转成百炼原生 content 里的 image(data URL)+text，
+// 否则 multipart body 直接 JSON.Unmarshal 会失败，画布报「AI 接口请求失败」。
+func TestBailianImagePrepareMultipartEdit(t *testing.T) {
+	channel := model.ModelChannel{Protocol: "openai", BaseURL: bailianTestBaseURL}
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	_ = w.WriteField("model", "qwen-image-3.0-pro")
+	_ = w.WriteField("prompt", "把参考图变成水彩画风格")
+	_ = w.WriteField("size", "1024x1024")
+	part, err := w.CreateFormFile("image", "ref.jpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write([]byte("fake-jpeg-bytes"))
+	_ = w.Close()
+
+	got, stop, err := prepareBailianImageRequest(aiProtocolRequest{
+		mode:        aiProtocolProxyRequest,
+		channel:     channel,
+		modelName:   "qwen-image-3.0-pro",
+		endpoint:    "/images/edits",
+		path:        bailianImageNativePath,
+		contentType: w.FormDataContentType(),
+		body:        buf.Bytes(),
+	})
+	if err != nil || !stop {
+		t.Fatalf("stop=%v err=%v", stop, err)
+	}
+	if got.contentType != "application/json" {
+		t.Fatalf("contentType=%q", got.contentType)
+	}
+	var native struct {
+		Model string `json:"model"`
+		Input struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content []struct {
+					Image string `json:"image"`
+					Text  string `json:"text"`
+				} `json:"content"`
+			} `json:"messages"`
+		} `json:"input"`
+		Parameters struct {
+			Size string `json:"size"`
+		} `json:"parameters"`
+	}
+	if err := json.Unmarshal(got.body, &native); err != nil {
+		t.Fatal(err)
+	}
+	if native.Model != "qwen-image-3.0-pro" || native.Parameters.Size != "1024*1024" {
+		t.Fatalf("model=%q size=%q", native.Model, native.Parameters.Size)
+	}
+	if len(native.Input.Messages) != 1 || len(native.Input.Messages[0].Content) != 2 {
+		t.Fatalf("content len=%d", len(native.Input.Messages[0].Content))
+	}
+	c := native.Input.Messages[0].Content
+	if !strings.HasPrefix(c[0].Image, "data:image/") || !strings.Contains(c[0].Image, ";base64,") {
+		t.Fatalf("image=%q", c[0].Image[:min(len(c[0].Image), 60)])
+	}
+	if c[1].Text != "把参考图变成水彩画风格" {
+		t.Fatalf("text=%q", c[1].Text)
+	}
+}
+
+// z-image-turbo 是纯文生图模型，带参考图的 edits 请求必须退化为只含 text 的
+// content，否则百炼返回 "Field 'text' is required in content item."。
+func TestBailianImageMultipartEditFallback(t *testing.T) {
+	channel := model.ModelChannel{Protocol: "openai", BaseURL: bailianTestBaseURL}
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	_ = w.WriteField("prompt", "a cat")
+	part, _ := w.CreateFormFile("image", "ref.jpg")
+	_, _ = part.Write([]byte("fake"))
+	_ = w.Close()
+	got, _, err := prepareBailianImageRequest(aiProtocolRequest{
+		mode: aiProtocolProxyRequest, channel: channel, modelName: "z-image-turbo",
+		endpoint: "/images/edits", path: bailianImageNativePath,
+		contentType: w.FormDataContentType(), body: buf.Bytes(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var native struct {
+		Input struct {
+			Messages []struct {
+				Content []map[string]any `json:"content"`
+			} `json:"messages"`
+		} `json:"input"`
+	}
+	if err := json.Unmarshal(got.body, &native); err != nil {
+		t.Fatal(err)
+	}
+	c := native.Input.Messages[0].Content
+	if len(c) != 1 || c[0]["text"] != "a cat" {
+		t.Fatalf("fallback content=%+v", c)
 	}
 }

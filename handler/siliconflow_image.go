@@ -13,11 +13,26 @@ import (
 	"github.com/tigerowo/infinite-canvas/model"
 )
 
-// 硅基流动图生图专用模型：上游没有 /images/edits 端点（404），
-// 必须走 /images/generations，参考图以 image=<data URL> 传递。
+// 硅基流动生图模型：上游没有 /images/edits 端点（404），图生图必须走
+// /images/generations。Qwen-Image-Edit 系列支持 image 参考图；其余文生图
+// 模型（MOSS / Qwen-Image / Kolors / Z-Image）不支持，带参考图时退化为文生图。
 var siliconImageModels = map[string]bool{
-	"Qwen/Qwen-Image-Edit":     true,
+	"Qwen/Qwen-Image-Edit":      true,
 	"Qwen/Qwen-Image-Edit-2509": true,
+	"OpenMOSS-Team/MOSS-Image":  true,
+	"Qwen/Qwen-Image":           true,
+	"Kwai-Kolors/Kolors":        true,
+	"Tongyi-MAI/Z-Image-Turbo":  true,
+	"Tongyi-MAI/Z-Image":        true,
+}
+
+// 这些模型只接受文本提示词，图生图请求里必须去掉 image 字段。
+var siliconTextOnlyImageModels = map[string]bool{
+	"OpenMOSS-Team/MOSS-Image": true,
+	"Qwen/Qwen-Image":          true,
+	"Kwai-Kolors/Kolors":       true,
+	"Tongyi-MAI/Z-Image-Turbo": true,
+	"Tongyi-MAI/Z-Image":       true,
 }
 
 func isSiliconImageChannel(channel model.ModelChannel) bool {
@@ -40,6 +55,18 @@ func prepareSiliconImageRequest(input aiProtocolRequest) (aiProtocolRequest, boo
 	body, err := normalizeSiliconImageBody(input.body, input.contentType, input.modelName)
 	if err != nil {
 		return input, true, err
+	}
+	// 纯文生图模型不支持参考图，删掉 image 字段退化为文生图，
+	// 否则上游 /images/generations 会拒绝 image 参数或返回 400。
+	if siliconTextOnlyImageModels[strings.TrimSpace(input.modelName)] {
+		var payload map[string]any
+		if json.Unmarshal(body, &payload) == nil {
+			delete(payload, "image")
+			delete(payload, "image_urls")
+			if cleaned, err := json.Marshal(payload); err == nil {
+				body = cleaned
+			}
+		}
 	}
 	input.body = body
 	input.contentType = "application/json"
