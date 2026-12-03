@@ -38,6 +38,7 @@ import { AssetPickerModal, type InsertAssetPayload } from "@/app/(user)/canvas/c
 import { CanvasNodeMaskEditDialog, type CanvasImageMaskEditPayload } from "@/app/(user)/canvas/components/canvas-node-mask-edit-dialog";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { IMAGE_MASK_EDIT_PROMPT_PREFIX } from "@/lib/image-reference-prompt";
+import { validateImageCapability } from "@/lib/image-model-capability";
 import {
     CreativeWorkflowWorkspace,
     type WorkflowExternalTaskFailure,
@@ -417,6 +418,24 @@ export default function ImagePage() {
     const generate = async () => {
         const snapshot = buildRequestSnapshot();
         if (!snapshot) return;
+        // 前置能力校验：带参考图却选了纯文生图模型（或图生图专用模型无参考图）时先弹窗提示，
+        // 避免提交后由上游拒绝才报错。用户仍可选择继续（尊重特殊用途），但默认引导取消。
+        const model = snapshot.displayConfig.imageModel || snapshot.displayConfig.model || "";
+        const issue = validateImageCapability(model, snapshot.references.length);
+        if (issue) {
+            const proceed = await new Promise<boolean>((resolve) => {
+                modal.confirm({
+                    title: "模型与参考图不匹配",
+                    content: issue.message,
+                    okText: "仍要提交",
+                    cancelText: "返回修改",
+                    okButtonProps: { danger: true },
+                    onOk: () => resolve(true),
+                    onCancel: () => resolve(false),
+                });
+            });
+            if (!proceed) return;
+        }
         setPrompt("");
         await submitGenerationBatch(snapshot);
     };
@@ -1445,7 +1464,12 @@ export default function ImagePage() {
                     event.target.value = "";
                 }}
             />
-            <PromptSelectDialog open={promptDialogOpen} onOpenChange={setPromptDialogOpen} onSelect={setPrompt} />
+            <PromptSelectDialog open={promptDialogOpen} onOpenChange={setPromptDialogOpen} onSelect={(value, item) => {
+                setPrompt(value);
+                if (item?.tags?.some((tag) => /需要参考图|图生图/i.test(tag))) {
+                    message.info("这条提示词标记为需要参考图：请上传参考图，并选择支持图生图的模型（模型下拉里标「文/图」或「图」）。");
+                }
+            }} />
             <AssetPickerModal open={assetPickerOpen} defaultTab="my-assets" onInsert={(payload) => void insertPickedAsset(payload)} onClose={() => setAssetPickerOpen(false)} />
             {maskEditTarget ? (
                 <CanvasNodeMaskEditDialog

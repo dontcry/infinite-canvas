@@ -5,6 +5,7 @@ import { Cpu } from "lucide-react";
 
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { useAutoDLWorkflowNames } from "@/hooks/use-autodl-workflow";
+import { getImageModelCapability, imageCapabilityLabel } from "@/lib/image-model-capability";
 import { isWorkflowProtocol } from "@/lib/model-channel";
 import { cn } from "@/lib/utils";
 import type { WorkflowRef } from "@/lib/workflow-channel";
@@ -125,7 +126,7 @@ export function ModelPicker({ config, value, channelId, capability, onChange, wo
                 {options.length ? (
                     options.map((option) => (
                         <SelectItem key={option.key} value={option.key} textValue={`${"workflowRef" in option ? option.label : modelLabel(option.model, option)} ${option.model} ${option.channelName}`}>
-                            <ModelLabel model={"workflowRef" in option ? option.workflowRef.workflowId : option.model} label={"workflowRef" in option ? `工作流 · ${option.label}` : modelLabel(option.model, option)} channelName={option.channelName} />
+                            <ModelLabel model={"workflowRef" in option ? option.workflowRef.workflowId : option.model} label={"workflowRef" in option ? `工作流 · ${option.label}` : modelLabel(option.model, option)} channelName={option.channelName} showImageCapability={capability === "image" && !("workflowRef" in option)} />
                         </SelectItem>
                     ))
                 ) : (
@@ -138,11 +139,22 @@ export function ModelPicker({ config, value, channelId, capability, onChange, wo
     );
 }
 
-function ModelLabel({ model, label, channelName }: { model: string; label?: string; channelName?: string }) {
+function ModelLabel({ model, label, channelName, showImageCapability }: { model: string; label?: string; channelName?: string; showImageCapability?: boolean }) {
+    const capability = showImageCapability ? getImageModelCapability(model) : null;
     return (
         <span className="flex min-w-0 items-center gap-2">
             <ModelIcon model={model} />
             <span className="truncate" title={model}>{label || model}</span>
+            {capability ? (
+                <span
+                    className={`shrink-0 rounded px-1 py-0.5 text-[10px] leading-none ${
+                        capability === "text-only" ? "bg-amber-500/15 text-amber-600 dark:text-amber-400" : capability === "edit-only" ? "bg-violet-500/15 text-violet-600 dark:text-violet-400" : "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                    }`}
+                    title={capability === "text-only" ? "仅文生图：不能带参考图" : capability === "edit-only" ? "图生图专用：必须带参考图" : "文生图 / 图生图均支持"}
+                >
+                    {imageCapabilityLabel(capability)}
+                </span>
+            ) : null}
             {channelName ? <span className="ml-auto max-w-24 shrink-0 truncate text-xs opacity-50">{channelName}</span> : null}
         </span>
     );
