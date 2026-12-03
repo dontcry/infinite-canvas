@@ -134,6 +134,8 @@ const CATEGORY_STORE_KEY = "infinite-canvas:image_generation_categories";
 const WORKBENCH_LAYOUT_KEY = "infinite-canvas:image-workbench-layout";
 const RESULT_VIEW_MODE_KEY = "infinite-canvas:image-result-view-mode";
 const IMAGE_TASK_POLL_INTERVAL_MS = 10000;
+// 生成中超过该时长仍未收敛，判定为僵尸任务并强制失败，避免永久占用"继续提交"按钮。
+const IMAGE_TASK_STALE_MS = 15 * 60 * 1000;
 const WORKFLOW_BUTTON_POSITION_KEY = "infinite-canvas:workflow-button-position";
 const logStore = localforage.createInstance({ name: "infinite-canvas", storeName: "image_generation_logs" });
 const categoryStore = localforage.createInstance({ name: "infinite-canvas", storeName: "image_generation_categories" });
@@ -181,8 +183,8 @@ export default function ImagePage() {
     const model = effectiveConfig.imageModel || effectiveConfig.model;
     const canGenerate = Boolean(prompt.trim() || config.imageWorkflowRef);
     const generationCount = Math.max(1, Math.min(10, Number(config.count) || 1));
-    const pendingCount = results.filter((item) => item.status === "pending").length;
-    const pendingLogCount = logs.filter((log) => log.status === "生成中" && log.task && !log.images.length).length;
+    const pendingCount = results.filter((item) => item.status === "pending" && !isStalePendingResult(item)).length;
+    const pendingLogCount = logs.filter((log) => log.status === "生成中" && log.task && !log.images.length && !isStaleImageLog(log)).length;
     const usesBackendImageTasks = (value: AiConfig) => value.channelMode === "remote" || (value.channelMode === "local" && Boolean(token));
     const imageTaskConfig = () => effectiveConfigRef.current;
 
@@ -193,7 +195,7 @@ export default function ImagePage() {
     };
 
     const pollPendingLogsOnce = (sourceLogs: GenerationLog[], context: WorkflowPollContext) => {
-        const pendingLogs = sourceLogs.filter((log) => log.status === "生成中" && log.task && !log.images.length && !pollingLogIdsRef.current.has(log.id));
+        const pendingLogs = sourceLogs.filter((log) => log.status === "生成中" && log.task && !log.images.length && !isStaleImageLog(log) && !pollingLogIdsRef.current.has(log.id));
         if (!pendingLogs.length) return;
         void pollImageTaskLogsOnce(pendingLogs, context);
     };
@@ -533,8 +535,11 @@ export default function ImagePage() {
                 );
             }
             const nextLog = { ...pendingLog, task, lastPolledAt: Date.now() };
-            await saveLog(nextLog, active);
-            if (!active()) throw new Error("登录状态已变化");
+            // task.id 是收敛的锚点，必须无条件落盘到 IndexedDB：账号切换时若被 active() 拦截，
+            // 日志会永远停留在 clientTaskId，后端查不到、轮询无法收敛，形成"生成中"僵尸。
+            // 服务端镜像同步由 saveLog 内部的 token 捕获自行处理（失败会被吞掉，不影响本地）。
+            await saveLog(nextLog);
+            if (!active()) return nextLog;
             setResults((value) => updateResultByLogId(value, pendingLog.id, { taskLogId: nextLog.id, task, progress: task.progress, lastPolledAt: nextLog.lastPolledAt }));
             return nextLog;
         } catch (error) {
@@ -875,6 +880,41 @@ export default function ImagePage() {
         saveLogChainRef.current = nextChain;
         await nextChain;
     };
+
+    // 僵尸收敛：把超过阈值的"生成中"日志强制写成失败，移出 results，使其不再占用
+    // "继续提交（N 个生成中）"。不传 active，刻意绕过账号切换时的 token 守门——
+    // 这是本地 IndexedDB 状态的自我修复，不能因为当前 token 与提交时不同而放弃。
+    const reconcileStaleImageLogs = async (sourceLogs: GenerationLog[]) => {
+        const now = Date.now();
+        const staleLogs = sourceLogs.filter((log) => isStaleImageLog(log, now));
+        if (!staleLogs.length) return;
+        const staleIds = new Set(staleLogs.map((log) => log.id));
+        const settledLogs = staleLogs.map((log) => ({
+            ...log,
+            status: "失败" as const,
+            durationMs: log.durationMs || now - log.createdAt,
+            failCount: Math.max(1, log.failCount || 0),
+            errors: log.errors?.length ? log.errors : ["任务超时未收敛，已自动判定为失败"],
+            errorDetails: log.errorDetails?.length ? log.errorDetails : ["生成任务超过 15 分钟仍停留在生成中状态，已自动收敛为失败，请重试。"],
+            lastPolledAt: now,
+        }));
+        await Promise.all(settledLogs.map((log) => saveLog(log)));
+        const settledById = new Map(settledLogs.map((log) => [log.id, log]));
+        setResults((value) => value.filter((item) => {
+            if (staleIds.has(item.id)) return false;
+            const matched = settledLogs.find((log) => imageResultMatchesLog(item, log));
+            return !matched || !staleIds.has(matched.id);
+        }));
+        setLogs((value) => value.map((log) => settledById.get(log.id) || log));
+    };
+
+    // 独立于 pendingLogCount 的定时清扫：即使账号切换导致轮询停摆，僵尸日志仍能被收敛。
+    useEffect(() => {
+        if (!isUserReady) return;
+        void reconcileStaleImageLogs(logsRef.current);
+        const timer = window.setInterval(() => void reconcileStaleImageLogs(logsRef.current), IMAGE_TASK_POLL_INTERVAL_MS);
+        return () => window.clearInterval(timer);
+    }, [isUserReady, userId]);
 
     const refreshLogs = async () => {
         const nextLogs = await readStoredLogs();
@@ -2573,6 +2613,22 @@ function imageLogTaskId(log: GenerationLog) {
 
 function isRecoverableImageTask(task: CanvasImageTask) {
     return !isCompletedImageTask(task) && !isFailedImageTask(task);
+}
+
+// 判定"生成中"日志是否已僵死：以最后一次轮询或创建时间为锚点，超过阈值视为僵尸。
+// 这是 local-first 架构的兜底：轮询可能因账号切换（signal abort/token 变化）或后端任务被清空
+// 而无法收敛，必须在本地给"生成中"一个终态出口，否则会永久占用"继续提交（N 个生成中）"。
+function isStaleImageLog(log: GenerationLog, now = Date.now()) {
+    if (log.status !== "生成中") return false;
+    const anchor = log.lastPolledAt || log.createdAt;
+    return Number.isFinite(anchor) && now - anchor > IMAGE_TASK_STALE_MS;
+}
+
+// pending result 的僵尸判定，与 isStaleImageLog 同口径，用于按钮计数与收敛。
+function isStalePendingResult(result: GenerationResult, now = Date.now()) {
+    if (result.status !== "pending") return false;
+    const anchor = result.lastPolledAt || result.createdAt;
+    return Number.isFinite(anchor) && now - anchor > IMAGE_TASK_STALE_MS;
 }
 
 function isCompletedImageTask(task: CanvasImageTask) {

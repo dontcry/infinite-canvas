@@ -24,6 +24,8 @@ RUN bun run build
 # 构建 Go 后端入口。
 FROM golang:1.25-alpine AS api-build
 
+# 国内网络下 proxy.golang.org 常超时，走 goproxy.cn 镜像。
+ENV GOPROXY=https://goproxy.cn,direct
 WORKDIR /app
 COPY go.mod go.sum ./
 COPY config ./config
